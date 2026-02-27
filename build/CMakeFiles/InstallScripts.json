@@ -1,0 +1,7 @@
+{
+	"InstallScripts" : 
+	[
+		"Y:/qubic/qraffle_migrator_cpp/build/cmake_install.cmake"
+	],
+	"Parallel" : false
+}

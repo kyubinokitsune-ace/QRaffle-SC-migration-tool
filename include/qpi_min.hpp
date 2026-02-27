@@ -1,18 +1,17 @@
 #pragma once
-
-// Minimal subset of QPI layout types required to compute the binary layout of QRaffle contract state.
-// This file intentionally contains ONLY POD-like data layout (no contract runtime hooks).
-//
-// IMPORTANT:
-// - Layout must match Qubic Core's qpi.h (id, Asset, Array, HashMap, HashSet) for state-file migration.
-// - Do not change packing pragmas. We rely on the platform's natural alignment, as Qubic does.
-
-#include <cstddef>
 #include <cstdint>
 #include <type_traits>
 
-namespace QPI
-{
+// Minimal subset of QPI data-structure layouts needed for *binary-compatible*
+// contract state migration.
+//
+// IMPORTANT:
+// - This header is NOT a full QPI implementation.
+// - It only mirrors the *memory layout* of types used by QRaffle state,
+//   so we can read/transform the persisted state blob safely.
+
+namespace qpi_min {
+
   using uint8  = std::uint8_t;
   using uint16 = std::uint16_t;
   using uint32 = std::uint32_t;
@@ -25,76 +24,60 @@ namespace QPI
 
   using bit = bool;
 
-  // Qubic's id is a 256-bit value (m256i) with 32 bytes and 8-byte alignment.
-  struct id
+  // In Qubic Core, `id` is `typedef m256i id;` where `m256i` is a union of 32 bytes
+  // with *natural alignment* (max member alignment = 8 via uint64_t).
+  union id
   {
-    uint64 _0;
-    uint64 _1;
-    uint64 _2;
-    uint64 _3;
+      uint8  u8[32];
+      uint16 u16[16];
+      uint32 u32[8];
+      uint64 u64[4];
   };
   static_assert(sizeof(id) == 32, "id must be 32 bytes");
-  static_assert(alignof(id) == 8, "id alignment must be 8 bytes");
+  static_assert(alignof(id) == alignof(uint64), "id alignment must be 8 bytes on typical platforms");
 
   struct Asset
   {
-    id issuer;
-    uint64 assetName;
+      id     issuer;
+      uint64 assetName;
   };
+  static_assert(sizeof(Asset) == 40, "Asset layout mismatch (expected 32 + 8)");
 
+  // QPI Array is a thin wrapper around a fixed-size array.
   template <typename T, uint64 L>
   struct Array
   {
-    T _values[L];
+      T _values[L];
+
+      // Helpers (not used by the migrator logic but handy for debugging/tests).
+      constexpr uint64 capacity() const { return L; }
+      T&       get(uint64 i)       { return _values[i]; }
+      const T& get(uint64 i) const { return _values[i]; }
+      void     set(uint64 i, const T& v) { _values[i] = v; }
   };
 
-  // HashFunction is declared for compatibility with QPI's template signature.
-  // It is never invoked by this migration tool.
-  template <typename KeyT>
-  class HashFunction
-  {
-  public:
-    static uint64 hash(const KeyT&);
-  };
-
-  // HashMap layout matches QPI:
-  // - element storage: KeyValuePair[L]
-  // - 2-bit occupancy flags per element
-  // - population counters
-  template <typename KeyT, typename ValueT, uint64 L, typename HashFunc = HashFunction<KeyT>>
+  // QPI HashMap / HashSet layout (data members only).
+  // In QPI, both have an optional HashFunc template parameter that does not affect layout.
+  template <typename KeyT, typename ValueT, uint64 L, typename HashFunc = void>
   struct HashMap
   {
-    static_assert(L && !(L & (L - 1)), "HashMap capacity must be 2^N");
+      static_assert(L && !(L & (L - 1)), "HashMap capacity must be power of two");
+      struct Element { KeyT key; ValueT value; };
 
-    struct KeyValuePair
-    {
-      KeyT key;
-      ValueT value;
-    };
-
-    KeyValuePair _elements[L];
-
-    // 2 bits per element: 0b00 free, 0b01 used, 0b10 marked-for-removal, 0b11 unused.
-    uint64 _occupationFlags[(L * 2 + 63) / 64];
-
-    uint64 _population;
-    uint64 _markRemovalCounter;
+      Element _elements[L];
+      uint64  _occupationFlags[(L * 2 + 63) / 64];
+      uint64  _population;
+      uint64  _markRemovalCounter;
   };
 
-  // HashSet layout matches QPI:
-  // - key storage: KeyT[L]
-  // - 2-bit occupancy flags per element
-  // - population counters
-  template <typename KeyT, uint64 L, typename HashFunc = HashFunction<KeyT>>
+  template <typename KeyT, uint64 L, typename HashFunc = void>
   struct HashSet
   {
-    static_assert(L && !(L & (L - 1)), "HashSet capacity must be 2^N");
-
-    KeyT _keys[L];
-
-    uint64 _occupationFlags[(L * 2 + 63) / 64];
-
-    uint64 _population;
-    uint64 _markRemovalCounter;
+      static_assert(L && !(L & (L - 1)), "HashSet capacity must be power of two");
+      KeyT   _keys[L];
+      uint64 _occupationFlags[(L * 2 + 63) / 64];
+      uint64 _population;
+      uint64 _markRemovalCounter;
   };
+
 }

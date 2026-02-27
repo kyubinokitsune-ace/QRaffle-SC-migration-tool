@@ -60,18 +60,18 @@ Binary:
 ## Usage
 
 ```bash
-qraffle_state_migrator <OLD contract0019.<epoch>> <NEW contract0019.<epoch>> [--init-dao=zero|current]
+qraffle_state_migrator <OLD contract0019.<epoch>> <NEW contract0019.<epoch>> [--dao-members=zero|current]
 ```
 
 Examples:
 
 ```bash
 # safest: initialize new field to 0 for all epochs
-./build/qraffle_state_migrator contract0019.185 contract0019.185.new --init-dao=zero
+./build/qraffle_state_migrator contract0019.185 contract0019.185.new --dao-members=zero
 
 # optional: initialize new field to *current* numberOfRegisters for all epochs
 # (not historically correct, but sometimes acceptable if you only care about post-migration epochs)
-./build/qraffle_state_migrator contract0019.185 contract0019.185.new --init-dao=current
+./build/qraffle_state_migrator contract0019.185 contract0019.185.new --dao-members=current
 ```
 
 The tool:

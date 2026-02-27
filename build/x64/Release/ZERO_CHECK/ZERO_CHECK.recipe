@@ -2,7 +2,7 @@
 <Project>
   <ProjectOutputs>
     <ProjectOutput>
-      <FullPath>Y:\qubic\qraffle_migrator_cpp\build\x64\Debug\ZERO_CHECK</FullPath>
+      <FullPath>Y:\qubic\qraffle_migrator_cpp\build\x64\Release\ZERO_CHECK</FullPath>
     </ProjectOutput>
   </ProjectOutputs>
   <ContentFiles />

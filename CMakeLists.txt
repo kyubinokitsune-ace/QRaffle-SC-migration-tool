@@ -11,9 +11,8 @@ add_executable(qraffle_state_migrator
 
 target_include_directories(qraffle_state_migrator PRIVATE include)
 
-# Keep binary small and deterministic
 if (MSVC)
   target_compile_options(qraffle_state_migrator PRIVATE /W4 /permissive-)
 else()
-  target_compile_options(qraffle_state_migrator PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(qraffle_state_migrator PRIVATE -Wall -Wextra -Wpedantic -O2)
 endif()

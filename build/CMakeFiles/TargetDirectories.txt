@@ -1,3 +1,0 @@
-Y:/qubic/qraffle_migrator_cpp/build/CMakeFiles/qraffle_state_migrator.dir
-Y:/qubic/qraffle_migrator_cpp/build/CMakeFiles/ALL_BUILD.dir
-Y:/qubic/qraffle_migrator_cpp/build/CMakeFiles/ZERO_CHECK.dir

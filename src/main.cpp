@@ -1,12 +1,10 @@
-#include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
-#include <vector>
 
 #include "qraffle_state_old.hpp"
 #include "qraffle_state_new.hpp"
@@ -15,118 +13,208 @@ namespace fs = std::filesystem;
 
 namespace
 {
-  using qraffle::StateOld;
-  using qraffle::StateNew;
-  using qraffle::QuRaffleInfoOld;
-  using qraffle::QuRaffleInfoNew;
-  using qraffle::QRAFFLE_MAX_EPOCH;
-
-  constexpr std::size_t kOldStateSize = sizeof(StateOld);
-  constexpr std::size_t kNewStateSize = sizeof(StateNew);
-
-  constexpr std::size_t kOffsetQuRafflesOld = offsetof(StateOld, QuRaffles);
-  constexpr std::size_t kOffsetQuRafflesNew = offsetof(StateNew, QuRaffles);
-  static_assert(kOffsetQuRafflesOld == kOffsetQuRafflesNew, "QuRaffles offset must match");
-
-  constexpr std::size_t kOldElemSize = sizeof(QuRaffleInfoOld);
-  constexpr std::size_t kNewElemSize = sizeof(QuRaffleInfoNew);
-  static_assert(kOldElemSize == 56, "Unexpected old element size");
-  static_assert(kNewElemSize == 64, "Unexpected new element size");
-
-  constexpr std::size_t kCount = static_cast<std::size_t>(QRAFFLE_MAX_EPOCH);
-  constexpr std::size_t kOldQuRafflesBytes = kCount * kOldElemSize;
-  constexpr std::size_t kNewQuRafflesBytes = kCount * kNewElemSize;
-
-  constexpr std::size_t kOldAfterQuRaffles = kOffsetQuRafflesOld + kOldQuRafflesBytes;
-  constexpr std::size_t kNewAfterQuRaffles = kOffsetQuRafflesNew + kNewQuRafflesBytes;
-
-  static_assert(kOldAfterQuRaffles <= kOldStateSize, "Old QuRaffles region must be inside old state");
-  static_assert(kNewAfterQuRaffles <= kNewStateSize, "New QuRaffles region must be inside new state");
-
-  static_assert(
-    kOldStateSize + (kCount * (kNewElemSize - kOldElemSize)) == kNewStateSize,
-    "New state size must equal old + delta"
-  );
-
-  constexpr std::size_t kOffsetNumberOfRegisters = offsetof(StateOld, numberOfRegisters);
-  static_assert(kOffsetNumberOfRegisters + sizeof(std::uint32_t) <= kOldStateSize);
+  using namespace qraffle;
+  using QPI::BitArray;
+  using QPI::id;
+  using QPI::isZeroId;
+  using QPI::uint32;
+  using QPI::uint64;
+  using QPI::uint8;
 
   [[noreturn]] void die(const std::string& msg)
   {
     throw std::runtime_error(msg);
   }
 
-  std::uint64_t file_size_u64(const fs::path& p)
+  uint64 file_size_u64(const fs::path& p)
   {
     std::error_code ec;
     const auto sz = fs::file_size(p, ec);
     if (ec) die("Failed to stat file: " + p.string() + " (" + ec.message() + ")");
-    return static_cast<std::uint64_t>(sz);
+    return static_cast<uint64>(sz);
   }
 
-  void copy_exact(std::ifstream& in, std::ofstream& out, std::uint64_t bytes)
+  template <typename T>
+  void read_exact(const fs::path& path, T& out)
   {
-    static constexpr std::size_t kBuf = 8 * 1024 * 1024;
-    std::vector<char> buf;
-    buf.resize(kBuf);
+    std::ifstream in(path, std::ios::binary);
+    if (!in) die("Failed to open input: " + path.string());
+    in.read(reinterpret_cast<char*>(&out), static_cast<std::streamsize>(sizeof(T)));
+    if (!in || in.gcount() != static_cast<std::streamsize>(sizeof(T)))
+      die("Failed to read full input file: " + path.string());
+  }
 
-    std::uint64_t remaining = bytes;
-    while (remaining > 0)
+  template <typename T>
+  void write_exact(const fs::path& path, const T& in)
+  {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    if (!out) die("Failed to open output: " + path.string());
+    out.write(reinterpret_cast<const char*>(&in), static_cast<std::streamsize>(sizeof(T)));
+    if (!out) die("Failed to write full output file: " + path.string());
+    out.flush();
+    if (!out) die("Failed to flush output: " + path.string());
+  }
+
+  template <typename MapT, typename Func>
+  void for_each_occupied(const MapT& map, Func&& fn)
+  {
+    for (uint64 i = 0; i < MapT::capacity(); ++i) {}
+  }
+
+  template <typename KeyT, typename ValueT, uint64 L, typename HashFunc, typename Func>
+  void for_each_occupied(const QPI::HashMap<KeyT, ValueT, L, HashFunc>& map, Func&& fn)
+  {
+    for (uint64 i = 0; i < L; ++i)
     {
-      const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, kBuf));
-      in.read(buf.data(), static_cast<std::streamsize>(chunk));
-      if (in.gcount() != static_cast<std::streamsize>(chunk))
-        die("Unexpected EOF while copying");
-      out.write(buf.data(), static_cast<std::streamsize>(chunk));
-      if (!out) die("Write failed while copying");
-      remaining -= chunk;
+      if (map.occupiedAt(i))
+      {
+        fn(map.keyAt(i), map.valueAt(i));
+      }
     }
   }
 
-  std::uint32_t read_u32_at(std::ifstream& in, std::uint64_t offset)
+  void migrate_votes(const StateOld& oldState, StateNew& newState)
   {
-    in.seekg(static_cast<std::streamoff>(offset), std::ios::beg);
-    if (!in) die("Seek failed");
-    std::uint32_t v = 0;
-    in.read(reinterpret_cast<char*>(&v), sizeof(v));
-    if (in.gcount() != static_cast<std::streamsize>(sizeof(v)))
-      die("Failed to read u32 at offset");
-    return v;
+    for_each_occupied(oldState.voteStatus, [&](const uint32& proposalIdx, const QPI::Array<VotedId, QRAFFLE_MAX_MEMBER>& voters) {
+      if (proposalIdx >= QRAFFLE_MAX_PROPOSAL_EPOCH) return;
+
+      const uint32 votedCount = oldState.numberOfVotedInProposal.get(proposalIdx);
+      for (uint32 i = 0; i < votedCount; ++i)
+      {
+        const VotedId& voted = voters.get(i);
+        if (isZeroId(voted.user)) continue;
+
+        BitArray<QRAFFLE_MAX_PROPOSAL_EPOCH> participation{};
+        BitArray<QRAFFLE_MAX_PROPOSAL_EPOCH> values{};
+
+        newState.voteParticipation.get(voted.user, participation);
+        newState.voteValues.get(voted.user, values);
+
+        participation.set(proposalIdx, true);
+        values.set(proposalIdx, voted.status);
+
+        if (!newState.voteParticipation.replace(voted.user, participation))
+          newState.voteParticipation.set(voted.user, participation);
+
+        if (!newState.voteValues.replace(voted.user, values))
+          newState.voteValues.set(voted.user, values);
+      }
+    });
   }
 
-  void write_u32_le(std::uint8_t* dst, std::uint32_t v)
+  void migrate_token_raffles(const StateOld& oldState, StateNew& newState)
   {
-    // Qubic uses little-endian on x86_64.
-    dst[0] = static_cast<std::uint8_t>(v & 0xFFu);
-    dst[1] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
-    dst[2] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
-    dst[3] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
+    for_each_occupied(oldState.tokenRaffleMembers, [&](const uint32& raffleIdx, const QPI::Array<id, QRAFFLE_MAX_MEMBER>& members) {
+      if (raffleIdx >= QRAFFLE_MAX_PROPOSAL_EPOCH) return;
+
+      const uint32 memberCount = oldState.numberOfTokenRaffleMembers.get(raffleIdx);
+      if (memberCount > QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE)
+      {
+        die(
+          "Active token raffle " + std::to_string(raffleIdx) +
+          " has " + std::to_string(memberCount) +
+          " members, but the new layout only has " +
+          std::to_string(QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE) +
+          " flat member slots per raffle."
+        );
+      }
+
+      for (uint32 memberIndex = 0; memberIndex < memberCount; ++memberIndex)
+      {
+        const id& member = members.get(memberIndex);
+        if (isZeroId(member)) continue;
+
+        BitArray<QRAFFLE_MAX_PROPOSAL_EPOCH> participation{};
+        newState.tokenRaffleParticipation.get(member, participation);
+        participation.set(raffleIdx, true);
+
+        if (!newState.tokenRaffleParticipation.replace(member, participation))
+          newState.tokenRaffleParticipation.set(member, participation);
+
+        const uint32 slotIndex = raffleIdx * QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE + memberIndex;
+        if (slotIndex >= QRAFFLE_MAX_MEMBER)
+        {
+          die("Computed token raffle slot index overflow for raffle " + std::to_string(raffleIdx));
+        }
+        newState.tokenRaffleMemberSlots.set(slotIndex, member);
+      }
+    });
+  }
+
+  void rebuild_proposals_per_proposer(const StateOld& oldState, StateNew& newState)
+  {
+    for (uint32 i = 0; i < oldState.numberOfProposals; ++i)
+    {
+      const ProposalInfo& proposal = oldState.proposals.get(i);
+      if (isZeroId(proposal.proposer)) continue;
+
+      uint8 count = 0;
+      newState.proposalsPerProposer.get(proposal.proposer, count);
+
+      if (count == 255)
+        die("proposalsPerProposer overflow for proposer while rebuilding state");
+
+      const uint8 next = static_cast<uint8>(count + 1);
+      if (!newState.proposalsPerProposer.replace(proposal.proposer, next))
+        newState.proposalsPerProposer.set(proposal.proposer, next);
+    }
+  }
+
+  void copy_unchanged_fields(const StateOld& oldState, StateNew& newState)
+  {
+    newState.registers = oldState.registers;
+    newState.proposals = oldState.proposals;
+    newState.numberOfVotedInProposal = oldState.numberOfVotedInProposal;
+    newState.quRaffleMembers = oldState.quRaffleMembers;
+
+    newState.activeTokenRaffle = oldState.activeTokenRaffle;
+    newState.numberOfTokenRaffleMembers = oldState.numberOfTokenRaffleMembers;
+
+    newState.QuRaffles = oldState.QuRaffles;
+    newState.tokenRaffle = oldState.tokenRaffle;
+    newState.quRaffleEntryAmount = oldState.quRaffleEntryAmount;
+    newState.shareholdersList = oldState.shareholdersList;
+
+    newState.initialRegister1 = oldState.initialRegister1;
+    newState.initialRegister2 = oldState.initialRegister2;
+    newState.initialRegister3 = oldState.initialRegister3;
+    newState.initialRegister4 = oldState.initialRegister4;
+    newState.initialRegister5 = oldState.initialRegister5;
+    newState.charityAddress = oldState.charityAddress;
+    newState.feeAddress = oldState.feeAddress;
+    newState.QXMRIssuer = oldState.QXMRIssuer;
+
+    newState.epochRevenue = oldState.epochRevenue;
+    newState.epochQXMRRevenue = oldState.epochQXMRRevenue;
+    newState.qREAmount = oldState.qREAmount;
+    newState.totalBurnAmount = oldState.totalBurnAmount;
+    newState.totalCharityAmount = oldState.totalCharityAmount;
+    newState.totalShareholderAmount = oldState.totalShareholderAmount;
+    newState.totalRegisterAmount = oldState.totalRegisterAmount;
+    newState.totalFeeAmount = oldState.totalFeeAmount;
+    newState.totalWinnerAmount = oldState.totalWinnerAmount;
+    newState.largestWinnerAmount = oldState.largestWinnerAmount;
+
+    newState.numberOfRegisters = oldState.numberOfRegisters;
+    newState.numberOfQuRaffleMembers = oldState.numberOfQuRaffleMembers;
+    newState.numberOfEntryAmountSubmitted = oldState.numberOfEntryAmountSubmitted;
+    newState.numberOfProposals = oldState.numberOfProposals;
+    newState.numberOfActiveTokenRaffle = oldState.numberOfActiveTokenRaffle;
+    newState.numberOfEndedTokenRaffle = oldState.numberOfEndedTokenRaffle;
+
+    newState.daoMemberCount = oldState.daoMemberCount;
   }
 
   void print_usage(const char* argv0)
   {
     std::cerr
       << "Usage:\n"
-      << "  " << argv0 << " <contract0019.<epoch> (OLD)> <contract0019.<epoch> (NEW)> [--init-dao=zero|current]\n\n"
-      << "Notes:\n"
-      << "  - Input must be the QRaffle state file BEFORE the layout change (old QRaffle.h).\n"
-      << "  - Output will be a QRaffle state file compatible with the NEW layout.\n"
-      << "  - --init-dao=current writes current numberOfRegisters into every QuRaffles[i].numberOfDaoMembers.\n"
-      << "    This is NOT historically correct, but can be useful if you only care about post-migration epochs.\n";
-  }
-
-  enum class DaoInitMode { Zero, Current };
-
-  DaoInitMode parse_init_mode(int argc, char** argv)
-  {
-    for (int i = 3; i < argc; ++i)
-    {
-      const std::string a(argv[i]);
-      if (a == "--init-dao=zero") return DaoInitMode::Zero;
-      if (a == "--init-dao=current") return DaoInitMode::Current;
-      die("Unknown argument: " + a);
-    }
-    return DaoInitMode::Zero;
+      << "  " << argv0 << " <contract0019.<epoch> OLD> <contract0019.<epoch> NEW>\n\n"
+      << "This migrates the upstream QRaffle state layout to the CURRENT feature/qraffle\n"
+      << "layout that uses:\n"
+      << "  - voteParticipation / voteValues\n"
+      << "  - tokenRaffleParticipation / tokenRaffleMemberSlots\n"
+      << "  - proposalsPerProposer\n";
   }
 }
 
@@ -134,7 +222,7 @@ int main(int argc, char** argv)
 {
   try
   {
-    if (argc < 3)
+    if (argc != 3)
     {
       print_usage(argv[0]);
       return 2;
@@ -142,18 +230,17 @@ int main(int argc, char** argv)
 
     const fs::path inPath(argv[1]);
     const fs::path outPath(argv[2]);
-    const DaoInitMode initMode = parse_init_mode(argc, argv);
 
     if (!fs::exists(inPath)) die("Input not found: " + inPath.string());
 
-    const auto inSize = file_size_u64(inPath);
-    if (inSize != kOldStateSize)
+    const uint64 inSize = file_size_u64(inPath);
+    if (inSize != sizeof(StateOld))
     {
       die(
         "Input file size mismatch.\n"
-        "  got      = " + std::to_string(inSize) + " bytes\n"
-        "  expected = " + std::to_string(kOldStateSize) + " bytes\n\n"
-        "This usually means you're pointing at the wrong contract file, wrong epoch, or wrong layout."
+        "  got      = " + std::to_string(inSize) + " bytes\n" +
+        "  expected = " + std::to_string(sizeof(StateOld)) + " bytes\n\n" +
+        "This tool expects the OLD upstream QRaffle state layout."
       );
     }
 
@@ -162,98 +249,39 @@ int main(int argc, char** argv)
       die("Refusing to overwrite existing output file: " + outPath.string());
     }
 
-    std::ifstream in(inPath, std::ios::binary);
-    if (!in) die("Failed to open input: " + inPath.string());
+    auto oldState = std::make_unique<StateOld>();
+    auto newState = std::make_unique<StateNew>();
 
-    std::ofstream out(outPath, std::ios::binary | std::ios::trunc);
-    if (!out) die("Failed to open output: " + outPath.string());
+    read_exact(inPath, *oldState);
 
-    std::uint32_t currentRegisters = 0;
-    if (initMode == DaoInitMode::Current)
+    // New state must start zeroed so absent maps/arrays stay empty/zero.
+    *newState = StateNew{};
+
+    copy_unchanged_fields(*oldState, *newState);
+    migrate_votes(*oldState, *newState);
+    migrate_token_raffles(*oldState, *newState);
+    rebuild_proposals_per_proposer(*oldState, *newState);
+
+    write_exact(outPath, *newState);
+
+    const uint64 outSize = file_size_u64(outPath);
+    if (outSize != sizeof(StateNew))
     {
-      currentRegisters = read_u32_at(in, kOffsetNumberOfRegisters);
-      // restore cursor to start
-      in.clear();
-      in.seekg(0, std::ios::beg);
+      die(
+        "Output file size mismatch.\n"
+        "  got      = " + std::to_string(outSize) + " bytes\n" +
+        "  expected = " + std::to_string(sizeof(StateNew)) + " bytes"
+      );
     }
 
-    std::cout << "QRaffle state migrator (contract index 19)\n";
+    std::cout << "QRaffle state migrator\n";
     std::cout << "Input : " << inPath << " (" << inSize << " bytes)\n";
-    std::cout << "Output: " << outPath << " (" << kNewStateSize << " bytes)\n";
-    std::cout << "QuRaffles offset: " << kOffsetQuRafflesOld << "\n";
-    std::cout << "QuRaffles elem old/new: " << kOldElemSize << " -> " << kNewElemSize << "\n";
-    std::cout << "Init mode: " << (initMode == DaoInitMode::Zero ? "zero" : "current")
-              << (initMode == DaoInitMode::Current ? (" (" + std::to_string(currentRegisters) + ")") : "")
-              << "\n\n";
-
-    // 1) Copy prefix (everything before QuRaffles)
-    copy_exact(in, out, kOffsetQuRafflesOld);
-
-    // 2) Convert QuRaffles array
-    // Ensure stream positions are correct
-    if (static_cast<std::uint64_t>(in.tellg()) != kOffsetQuRafflesOld) die("Internal error: input cursor mismatch before QuRaffles");
-
-    // Chunked conversion to avoid large allocations
-    const std::size_t elemsPerChunk = 4096;
-    std::vector<std::uint8_t> oldBuf;
-    std::vector<std::uint8_t> newBuf;
-    oldBuf.resize(elemsPerChunk * kOldElemSize);
-    newBuf.resize(elemsPerChunk * kNewElemSize);
-
-    std::size_t processed = 0;
-    while (processed < kCount)
-    {
-      const std::size_t n = std::min(elemsPerChunk, kCount - processed);
-      const std::size_t oldBytes = n * kOldElemSize;
-      const std::size_t newBytes = n * kNewElemSize;
-
-      in.read(reinterpret_cast<char*>(oldBuf.data()), static_cast<std::streamsize>(oldBytes));
-      if (in.gcount() != static_cast<std::streamsize>(oldBytes)) die("Unexpected EOF inside QuRaffles");
-
-      // Expand each element: [56 old bytes] + [dao_members u32] + [padding u32]
-      std::uint8_t* dst = newBuf.data();
-      const std::uint8_t* src = oldBuf.data();
-      for (std::size_t i = 0; i < n; ++i)
-      {
-        std::memcpy(dst, src, kOldElemSize);
-        const std::uint32_t dao = (initMode == DaoInitMode::Current) ? currentRegisters : 0u;
-        write_u32_le(dst + kOldElemSize, dao);
-        write_u32_le(dst + kOldElemSize + 4, 0u); // padding to keep deterministic bytes
-
-        src += kOldElemSize;
-        dst += kNewElemSize;
-      }
-
-      out.write(reinterpret_cast<const char*>(newBuf.data()), static_cast<std::streamsize>(newBytes));
-      if (!out) die("Write failed inside QuRaffles");
-
-      processed += n;
-
-      if ((processed % (4096 * 4)) == 0)
-      {
-        std::cout << "  migrated " << processed << "/" << kCount << " QuRaffles entries\n";
-      }
-    }
-
-    // 3) Copy suffix (everything after QuRaffles)
-    const std::uint64_t tailBytes = static_cast<std::uint64_t>(kOldStateSize) - static_cast<std::uint64_t>(kOldAfterQuRaffles);
-
-    // Verify input cursor
-    const auto inPos = static_cast<std::uint64_t>(in.tellg());
-    if (inPos != static_cast<std::uint64_t>(kOldAfterQuRaffles))
-      die("Internal error: input cursor mismatch after QuRaffles (" + std::to_string(inPos) + ")");
-
-    copy_exact(in, out, tailBytes);
-
-    out.flush();
-    if (!out) die("Flush failed");
-
-    const auto outSize = file_size_u64(outPath);
-    if (outSize != kNewStateSize)
-      die("Output size mismatch after write: got " + std::to_string(outSize) + ", expected " + std::to_string(kNewStateSize));
-
-    std::cout << "\n✅ Done. Output file size verified.\n";
-    std::cout << "Next: replace contract0019.<epoch> with the migrated output on your QUBIC boot disk before booting the new binary.\n";
+    std::cout << "Output: " << outPath << " (" << outSize << " bytes)\n";
+    std::cout << "Old state size : " << sizeof(StateOld) << "\n";
+    std::cout << "New state size : " << sizeof(StateNew) << "\n";
+    std::cout << "Token raffle slot size per active raffle: " << QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE << "\n";
+    std::cout << "\n✅ Migration finished.\n";
+    std::cout << "Next: replace contract0019.<epoch> with the migrated file before booting the current feature/qraffle binary.\n";
 
     return 0;
   }

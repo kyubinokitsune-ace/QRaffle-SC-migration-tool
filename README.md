@@ -1,36 +1,26 @@
-# QRaffle state migrator (updated for current `feature/qraffle`)
+# QRaffle state migrator (current feature/qraffle)
 
-This tool migrates the **old upstream QRaffle state file** (`contract0019.<epoch>`) to the
-**current `double-k-3033/core` `feature/qraffle` state layout**.
+This tool migrates the persisted QRaffle state file from the upstream `qubic/core`
+layout to the current `double-k-3033/core` `feature/qraffle` layout.
 
-## Current layout changes handled
+Contract file:
+- `contract0019.<epoch>`
 
-Compared with upstream `qubic/core` `QRaffle.h`, the current feature branch changes persisted state:
+## What this migrates
 
-- `voteStatus + tmpVoteStatus` -> `voteParticipation + voteValues`
-- `tokenRaffleMembers + tmpTokenRaffleMembers` -> `tokenRaffleParticipation + tokenRaffleMemberSlots`
-- adds `proposalsPerProposer`
+Old upstream state stores proposal votes as:
+- `voteStatus`
+- `tmpVoteStatus`
 
-## Important migration behavior
+Current `feature/qraffle` stores proposal votes as:
+- `voteParticipation`
+- `voteValues`
 
-### Votes
-The tool reconstructs:
+Current `feature/qraffle` also adds:
+- `proposalsPerProposer`
 
-- `voteParticipation[user][proposalIndex] = 1`
-- `voteValues[user][proposalIndex] = old yes/no bit`
-
-by scanning the old persisted `voteStatus` map.
-
-### Token raffle members
-The tool reconstructs:
-
-- `tokenRaffleParticipation[user][raffleIndex] = 1`
-- `tokenRaffleMemberSlots[raffleIndex * QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE + memberIndex] = user`
-
-by scanning the old persisted `tokenRaffleMembers` map.
-
-### Proposal counts
-The tool rebuilds `proposalsPerProposer` from the active `proposals` array.
+Token-raffle member storage remains in the old-style containers in the current
+branch snapshot, so those fields are copied as-is.
 
 ## Build
 
@@ -45,7 +35,9 @@ cmake --build build -j
 ./build/qraffle_state_migrator contract0019.<epoch> contract0019.<epoch>.migrated
 ```
 
-## Safety note
+## Safety notes
 
-The new layout reserves only `QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE = 512` flat member slots per active token raffle.
-If an old active token raffle has more than 512 members, the tool aborts rather than silently truncating data.
+- Input must be the **old upstream QRaffle** state layout.
+- Output is the **current feature/qraffle** state layout.
+- The tool refuses to overwrite an existing output file.
+- Always test the migrated state on a non-production node first.

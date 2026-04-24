@@ -1,0 +1,3 @@
+/mnt/data/qraffle_update_work/qraffle_state_migrator_v2/build/CMakeFiles/qraffle_state_migrator.dir
+/mnt/data/qraffle_update_work/qraffle_state_migrator_v2/build/CMakeFiles/edit_cache.dir
+/mnt/data/qraffle_update_work/qraffle_state_migrator_v2/build/CMakeFiles/rebuild_cache.dir

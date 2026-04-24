@@ -55,12 +55,6 @@ namespace
     if (!out) die("Failed to flush output: " + path.string());
   }
 
-  template <typename MapT, typename Func>
-  void for_each_occupied(const MapT& map, Func&& fn)
-  {
-    for (uint64 i = 0; i < MapT::capacity(); ++i) {}
-  }
-
   template <typename KeyT, typename ValueT, uint64 L, typename HashFunc, typename Func>
   void for_each_occupied(const QPI::HashMap<KeyT, ValueT, L, HashFunc>& map, Func&& fn)
   {
@@ -102,45 +96,6 @@ namespace
     });
   }
 
-  void migrate_token_raffles(const StateOld& oldState, StateNew& newState)
-  {
-    for_each_occupied(oldState.tokenRaffleMembers, [&](const uint32& raffleIdx, const QPI::Array<id, QRAFFLE_MAX_MEMBER>& members) {
-      if (raffleIdx >= QRAFFLE_MAX_PROPOSAL_EPOCH) return;
-
-      const uint32 memberCount = oldState.numberOfTokenRaffleMembers.get(raffleIdx);
-      if (memberCount > QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE)
-      {
-        die(
-          "Active token raffle " + std::to_string(raffleIdx) +
-          " has " + std::to_string(memberCount) +
-          " members, but the new layout only has " +
-          std::to_string(QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE) +
-          " flat member slots per raffle."
-        );
-      }
-
-      for (uint32 memberIndex = 0; memberIndex < memberCount; ++memberIndex)
-      {
-        const id& member = members.get(memberIndex);
-        if (isZeroId(member)) continue;
-
-        BitArray<QRAFFLE_MAX_PROPOSAL_EPOCH> participation{};
-        newState.tokenRaffleParticipation.get(member, participation);
-        participation.set(raffleIdx, true);
-
-        if (!newState.tokenRaffleParticipation.replace(member, participation))
-          newState.tokenRaffleParticipation.set(member, participation);
-
-        const uint32 slotIndex = raffleIdx * QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE + memberIndex;
-        if (slotIndex >= QRAFFLE_MAX_MEMBER)
-        {
-          die("Computed token raffle slot index overflow for raffle " + std::to_string(raffleIdx));
-        }
-        newState.tokenRaffleMemberSlots.set(slotIndex, member);
-      }
-    });
-  }
-
   void rebuild_proposals_per_proposer(const StateOld& oldState, StateNew& newState)
   {
     for (uint32 i = 0; i < oldState.numberOfProposals; ++i)
@@ -168,7 +123,9 @@ namespace
     newState.quRaffleMembers = oldState.quRaffleMembers;
 
     newState.activeTokenRaffle = oldState.activeTokenRaffle;
+    newState.tokenRaffleMembers = oldState.tokenRaffleMembers;
     newState.numberOfTokenRaffleMembers = oldState.numberOfTokenRaffleMembers;
+    newState.tmpTokenRaffleMembers = oldState.tmpTokenRaffleMembers;
 
     newState.QuRaffles = oldState.QuRaffles;
     newState.tokenRaffle = oldState.tokenRaffle;
@@ -213,8 +170,8 @@ namespace
       << "This migrates the upstream QRaffle state layout to the CURRENT feature/qraffle\n"
       << "layout that uses:\n"
       << "  - voteParticipation / voteValues\n"
-      << "  - tokenRaffleParticipation / tokenRaffleMemberSlots\n"
-      << "  - proposalsPerProposer\n";
+      << "  - proposalsPerProposer\n"
+      << "while preserving the current token-raffle member storage layout.\n";
   }
 }
 
@@ -254,12 +211,10 @@ int main(int argc, char** argv)
 
     read_exact(inPath, *oldState);
 
-    // New state must start zeroed so absent maps/arrays stay empty/zero.
     *newState = StateNew{};
 
     copy_unchanged_fields(*oldState, *newState);
     migrate_votes(*oldState, *newState);
-    migrate_token_raffles(*oldState, *newState);
     rebuild_proposals_per_proposer(*oldState, *newState);
 
     write_exact(outPath, *newState);
@@ -279,7 +234,6 @@ int main(int argc, char** argv)
     std::cout << "Output: " << outPath << " (" << outSize << " bytes)\n";
     std::cout << "Old state size : " << sizeof(StateOld) << "\n";
     std::cout << "New state size : " << sizeof(StateNew) << "\n";
-    std::cout << "Token raffle slot size per active raffle: " << QRAFFLE_TOKEN_RAFFLE_SLOT_SIZE << "\n";
     std::cout << "\n✅ Migration finished.\n";
     std::cout << "Next: replace contract0019.<epoch> with the migrated file before booting the current feature/qraffle binary.\n";
 

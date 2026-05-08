@@ -1,5 +1,13 @@
 #pragma once
 
+// Minimal QPI subset that matches the on-disk byte layout of qubic-core's
+// QPI primitives (id, BitArray, Array, HashMap, HashSet) so a contract
+// state file can be parsed and rewritten outside of a node.
+//
+// The byte layout MUST stay identical to qubic-core/src/contracts/qpi.h
+// and qubic-core/src/platform/m256.h. Add new members only at the END
+// of structs and only after verifying with qubic-core sources.
+
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -17,15 +25,19 @@ namespace QPI
   using sint32 = std::int32_t;
   using sint64 = std::int64_t;
 
+  // Mirrors qpi.h `struct bit { char charValue; }`.
   struct bit
   {
     char charValue;
 
     bit(bool v = false) : charValue(v ? 1 : 0) {}
-    operator bool() const { return !!charValue; }
+    operator bool() const { return charValue != 0; }
   };
   static_assert(sizeof(bit) == 1, "QPI::bit must be 1 byte");
 
+  // Mirrors m256i (qubic-core/src/platform/m256.h). m256i is a 32-byte
+  // union with `struct { uint64_t _0,_1,_2,_3; } u64;`. The byte layout of
+  // four contiguous uint64s is identical.
   struct id
   {
     uint64 _0{};
@@ -37,10 +49,7 @@ namespace QPI
     {
       return a._0 == b._0 && a._1 == b._1 && a._2 == b._2 && a._3 == b._3;
     }
-    friend bool operator!=(const id& a, const id& b)
-    {
-      return !(a == b);
-    }
+    friend bool operator!=(const id& a, const id& b) { return !(a == b); }
   };
   static_assert(sizeof(id) == 32, "QPI::id must be 32 bytes");
   static_assert(alignof(id) == 8, "QPI::id alignment must be 8 bytes");
@@ -55,35 +64,36 @@ namespace QPI
     id issuer{};
     uint64 assetName{};
   };
+  static_assert(sizeof(Asset) == 40, "QPI::Asset must be 40 bytes");
 
   template <uint64 L>
   struct BitArray
   {
   private:
-    static_assert(L && !(L & (L - 1)), "The capacity of the BitArray must be 2^N.");
+    static_assert(L && !(L & (L - 1)), "BitArray capacity must be 2^N");
     static constexpr uint64 _elements = ((L + 63) / 64);
     uint64 _values[_elements]{};
 
   public:
-    static inline constexpr uint64 capacity() { return L; }
+    static constexpr uint64 capacity() { return L; }
 
-    inline bit get(uint64 index) const
+    bit get(uint64 index) const
     {
       return (_values[(index >> 6) & (_elements - 1)] >> (index & 63)) & 1ULL;
     }
 
-    inline void set(uint64 index, bit value)
+    void set(uint64 index, bit value)
     {
-      const uint64 pos = (index >> 6) & (_elements - 1);
+      const uint64 word = (index >> 6) & (_elements - 1);
       const uint64 mask = 1ULL << (index & 63);
       const uint64 bitv = static_cast<uint64>(static_cast<bool>(value)) << (index & 63);
-      _values[pos] = (_values[pos] & ~mask) | bitv;
+      _values[word] = (_values[word] & ~mask) | bitv;
     }
 
-    inline void setAll(bit value)
+    void setAll(bit value)
     {
-      const uint64 setValue = value ? 0xffffffffffffffffULL : 0ULL;
-      for (uint64 i = 0; i < _elements; ++i) _values[i] = setValue;
+      const uint64 v = value ? 0xffffffffffffffffULL : 0ULL;
+      for (uint64 i = 0; i < _elements; ++i) _values[i] = v;
     }
   };
 
@@ -91,33 +101,29 @@ namespace QPI
   struct Array
   {
   private:
-    static_assert(L && !(L & (L - 1)), "The capacity of the array must be 2^N.");
+    static_assert(L && !(L & (L - 1)), "Array capacity must be 2^N");
     T _values[L]{};
 
   public:
-    static inline constexpr uint64 capacity() { return L; }
+    static constexpr uint64 capacity() { return L; }
 
-    inline const T& get(uint64 index) const
-    {
-      return _values[index & (L - 1)];
-    }
+    const T& get(uint64 index) const { return _values[index & (L - 1)]; }
+    void set(uint64 index, const T& value) { _values[index & (L - 1)] = value; }
 
-    inline void set(uint64 index, const T& value)
-    {
-      _values[index & (L - 1)] = value;
-    }
-
-    inline const T* data() const { return _values; }
-    inline T* data() { return _values; }
+    const T* data() const { return _values; }
+    T* data() { return _values; }
   };
 
+  // Default hash falls back to FNV-1a on the raw bytes. This is NOT the same
+  // as qubic-core's K12 default, so callers MUST NOT rely on it for any key
+  // type that needs to be lookup-compatible with a qubic node. We only keep
+  // it so the templates compile for keys we never insert (e.g. uint32, used
+  // only for read-side iteration of legacy hash maps).
   template <typename KeyT>
   struct HashFunction
   {
     static uint64 hash(const KeyT& key)
     {
-      // Placeholder hash for unsupported key types in this migration tool.
-      // We only rely on explicit specializations below for actual map writes.
       const auto* p = reinterpret_cast<const std::uint8_t*>(&key);
       uint64 h = 1469598103934665603ULL;
       for (std::size_t i = 0; i < sizeof(KeyT); ++i)
@@ -129,33 +135,26 @@ namespace QPI
     }
   };
 
+  // Specialization that matches qubic-core: HashFunction<m256i>::hash(key)
+  // returns key.u64._0. On-disk the first uint64 is _0, so we use that.
   template <>
   struct HashFunction<id>
   {
-    static uint64 hash(const id& key)
-    {
-      // qpi_hash_map_impl.h specializes id/m256i hash to first 8 bytes.
-      return key._0;
-    }
+    static uint64 hash(const id& key) { return key._0; }
   };
 
-  template <>
-  struct HashFunction<uint32>
-  {
-    static uint64 hash(const uint32& key)
-    {
-      // We do not rely on uint32 hashing for migration logic.
-      // This exists only to keep template code complete.
-      uint64 v = key;
-      v ^= v >> 33;
-      v *= 0xff51afd7ed558ccdULL;
-      v ^= v >> 33;
-      v *= 0xc4ceb9fe1a85ec53ULL;
-      v ^= v >> 33;
-      return v;
-    }
-  };
-
+  // The on-disk layout of HashMap<KeyT, ValueT, L> in qubic-core is:
+  //   Element { KeyT key; ValueT value; } _elements[L];
+  //   uint64 _occupationFlags[(L * 2 + 63) / 64];
+  //   uint64 _population;
+  //   uint64 _markRemovalCounter;
+  //
+  // 2 bits per slot inside _occupationFlags:
+  //   0b00 = empty, 0b01 = occupied, 0b10 = marked for removal.
+  //
+  // Lookups probe linearly from `hash(key) & (L-1)` and stop on state==0.
+  // This implementation reproduces the same probing behavior so anything
+  // we write here is found by a real qubic node at runtime.
   template <typename KeyT, typename ValueT, uint64 L, typename HashFunc = HashFunction<KeyT>>
   struct HashMap
   {
@@ -175,12 +174,12 @@ namespace QPI
   private:
     static constexpr uint64 stateMask = 3ULL;
 
-    inline uint64 slotState(uint64 index) const
+    uint64 slotState(uint64 index) const
     {
       return (_occupationFlags[index >> 5] >> ((index & 31ULL) << 1ULL)) & stateMask;
     }
 
-    inline void setSlotState(uint64 index, uint64 state)
+    void setSlotState(uint64 index, uint64 state)
     {
       const uint64 shift = ((index & 31ULL) << 1ULL);
       uint64& word = _occupationFlags[index >> 5];
@@ -188,12 +187,12 @@ namespace QPI
     }
 
   public:
-    inline bool contains(const KeyT& key) const
-    {
-      return getElementIndex(key) != -1;
-    }
+    static constexpr uint64 capacity() { return L; }
+    uint64 population() const { return _population; }
 
-    inline bool get(const KeyT& key, ValueT& value) const
+    bool contains(const KeyT& key) const { return getElementIndex(key) != -1; }
+
+    bool get(const KeyT& key, ValueT& value) const
     {
       const sint64 idx = getElementIndex(key);
       if (idx < 0) return false;
@@ -201,7 +200,7 @@ namespace QPI
       return true;
     }
 
-    inline bool replace(const KeyT& key, const ValueT& value)
+    bool replace(const KeyT& key, const ValueT& value)
     {
       const sint64 idx = getElementIndex(key);
       if (idx < 0) return false;
@@ -209,7 +208,9 @@ namespace QPI
       return true;
     }
 
-    inline sint64 set(const KeyT& key, const ValueT& value)
+    // Insert or replace. Returns the slot index, or -1 if the map is full
+    // and the key isn't already present.
+    sint64 set(const KeyT& key, const ValueT& value)
     {
       sint64 firstTombstone = -1;
       uint64 index = HashFunc::hash(key) & (L - 1);
@@ -254,7 +255,7 @@ namespace QPI
       return -1;
     }
 
-    inline sint64 getElementIndex(const KeyT& key) const
+    sint64 getElementIndex(const KeyT& key) const
     {
       uint64 index = HashFunc::hash(key) & (L - 1);
       for (uint64 probe = 0; probe < L; ++probe)
@@ -267,22 +268,17 @@ namespace QPI
       return -1;
     }
 
-    inline bool occupiedAt(uint64 index) const
-    {
-      return slotState(index) == 1;
-    }
-
-    inline const KeyT& keyAt(uint64 index) const
-    {
-      return _elements[index & (L - 1)].key;
-    }
-
-    inline const ValueT& valueAt(uint64 index) const
-    {
-      return _elements[index & (L - 1)].value;
-    }
+    bool occupiedAt(uint64 index) const { return slotState(index) == 1; }
+    const KeyT& keyAt(uint64 index) const { return _elements[index & (L - 1)].key; }
+    const ValueT& valueAt(uint64 index) const { return _elements[index & (L - 1)].value; }
   };
 
+  // HashSet has the same on-disk layout as HashMap minus the value field
+  // (qubic-core/src/contracts/qpi.h):
+  //   KeyT _keys[L];
+  //   uint64 _occupationFlags[(L * 2 + 63) / 64];
+  //   uint64 _population;
+  //   uint64 _markRemovalCounter;
   template <typename KeyT, uint64 L, typename HashFunc = HashFunction<KeyT>>
   struct HashSet
   {
@@ -292,5 +288,83 @@ namespace QPI
     uint64 _occupationFlags[(L * 2 + 63) / 64]{};
     uint64 _population{};
     uint64 _markRemovalCounter{};
+
+  private:
+    static constexpr uint64 stateMask = 3ULL;
+
+    uint64 slotState(uint64 index) const
+    {
+      return (_occupationFlags[index >> 5] >> ((index & 31ULL) << 1ULL)) & stateMask;
+    }
+
+    void setSlotState(uint64 index, uint64 state)
+    {
+      const uint64 shift = ((index & 31ULL) << 1ULL);
+      uint64& word = _occupationFlags[index >> 5];
+      word = (word & ~(stateMask << shift)) | ((state & stateMask) << shift);
+    }
+
+  public:
+    static constexpr uint64 capacity() { return L; }
+    uint64 population() const { return _population; }
+
+    sint64 getElementIndex(const KeyT& key) const
+    {
+      uint64 index = HashFunc::hash(key) & (L - 1);
+      for (uint64 probe = 0; probe < L; ++probe)
+      {
+        const uint64 state = slotState(index);
+        if (state == 0) return -1;
+        if (state == 1 && _keys[index] == key) return static_cast<sint64>(index);
+        index = (index + 1) & (L - 1);
+      }
+      return -1;
+    }
+
+    bool contains(const KeyT& key) const { return getElementIndex(key) != -1; }
+
+    // Insert key. No-op when key already present. Returns slot index, or -1
+    // if the set is full and the key wasn't found.
+    sint64 add(const KeyT& key)
+    {
+      sint64 firstTombstone = -1;
+      uint64 index = HashFunc::hash(key) & (L - 1);
+
+      for (uint64 probe = 0; probe < L; ++probe)
+      {
+        const uint64 state = slotState(index);
+        if (state == 0)
+        {
+          const uint64 target = (firstTombstone >= 0) ? static_cast<uint64>(firstTombstone) : index;
+          setSlotState(target, 1);
+          _keys[target] = key;
+          ++_population;
+          return static_cast<sint64>(target);
+        }
+        if (state == 1)
+        {
+          if (_keys[index] == key) return static_cast<sint64>(index);
+        }
+        else if (state == 2)
+        {
+          if (firstTombstone < 0) firstTombstone = static_cast<sint64>(index);
+        }
+        index = (index + 1) & (L - 1);
+      }
+
+      if (firstTombstone >= 0)
+      {
+        const uint64 target = static_cast<uint64>(firstTombstone);
+        setSlotState(target, 1);
+        _keys[target] = key;
+        ++_population;
+        return firstTombstone;
+      }
+
+      return -1;
+    }
+
+    bool occupiedAt(uint64 index) const { return slotState(index) == 1; }
+    const KeyT& keyAt(uint64 index) const { return _keys[index & (L - 1)]; }
   };
 }
